@@ -20,7 +20,7 @@ public static class ZapretServiceCommands
 {
     private static readonly Regex DigitSortRegex = new(@"(\d+)", RegexOptions.Compiled);
     private static readonly Regex MenuOptionLineRegex = new(
-        @"^\s*\d+\.\s+(Install Service|Remove Services|Check Status|Game Filter|IPSet Filter|Auto-Update|Replace active fakes|Update IPSet|Update Hosts|Check for Updates|Run Diagnostics|Run Tests|Exit)\b",
+        @"^\s*\d+\.\s+(Install Service|Reinstall Service|Remove Services|Check Status|Game Filter|IPSet Filter|Auto-Update|YouTube WS|Replace active fakes|Update IPSet|Update Hosts|Check for Updates|Run Diagnostics|Run Tests|Exit)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex InstallBatLineRegex = new(
         @"^\d+\.\s+general.*\.bat\s*$",
@@ -29,10 +29,13 @@ public static class ZapretServiceCommands
         @"Select option \(0-\d+\):",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex MenuItemRegex = new(
-        @"^\s*(\d+)\.\s+(Install Service|Remove Services|Check Status|Update IPSet|Update Hosts|Run Diagnostics|Run Tests)\b",
+        @"^\s*(\d+)\.\s+(Install Service|Reinstall Service|Remove Services|Check Status|Update IPSet|Update Hosts|Run Diagnostics|Run Tests)\b",
         RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.Compiled);
     private static readonly Regex InstallFilePromptRegex = new(
-        @"Input file index|Input option \(0-\d+",
+        @"Input file index|Input option \(0-\d+|Select option \(0-\d+, default:",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex WinwsProcessRegex = new(
+        @"winws2?\.exe",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public const string ArgAdmin = "admin";
@@ -40,13 +43,14 @@ public static class ZapretServiceCommands
     public const string MenuInstall = "1";
     public const string MenuRemove = "2";
     public const string MenuStatus = "3";
-    // Indexes from service.bat before v1.10.3. That release inserted "Replace active fakes"
-    // at 7, so later items moved. The runner replaces the first stdin line with the index
-    // printed by the menu that is actually running.
-    public const string MenuUpdateIpSet = "7";
-    public const string MenuUpdateHosts = "8";
-    public const string MenuDiagnostics = "10";
-    public const string MenuRunTests = "11";
+    // Fallback indexes from service.bat 2.0.0. Earlier menus used different numbers
+    // after items such as "Replace active fakes" and "YouTube WS" were inserted.
+    // The runner replaces the first stdin line with the index printed by the menu
+    // that is actually running.
+    public const string MenuUpdateIpSet = "9";
+    public const string MenuUpdateHosts = "10";
+    public const string MenuDiagnostics = "12";
+    public const string MenuRunTests = "13";
 
     public static readonly IReadOnlyList<string> StdinRemoveServices = [MenuRemove, ""];
     public static readonly IReadOnlyList<string> StdinCheckStatus = [MenuStatus, ""];
@@ -210,15 +214,11 @@ public static class ZapretServiceCommands
         if (!zapretRunning)
             return false;
 
-        if (text.Contains("Bypass (winws.exe) is NOT RUNNING", StringComparison.OrdinalIgnoreCase) ||
-            text.Contains("winws.exe is NOT RUNNING", StringComparison.OrdinalIgnoreCase))
-        {
+        if (IsBypassNotRunning(text))
             return false;
-        }
 
-        return text.Contains("Bypass (winws.exe)", StringComparison.OrdinalIgnoreCase) ||
-               (text.Contains("winws.exe", StringComparison.OrdinalIgnoreCase) &&
-                text.Contains("RUNNING", StringComparison.OrdinalIgnoreCase));
+        return MentionsBypass(text) &&
+               text.Contains("RUNNING", StringComparison.OrdinalIgnoreCase);
     }
 
     public static Task<ZapretBatResult> RemoveServicesAsync(
@@ -301,7 +301,7 @@ public static class ZapretServiceCommands
         Match? last = null;
         foreach (Match match in MenuItemRegex.Matches(output))
         {
-            if (match.Groups[2].Value.Equals(label, StringComparison.OrdinalIgnoreCase))
+            if (MenuLabelMatches(match.Groups[2].Value, operation, label))
                 last = match;
         }
 
@@ -355,6 +355,23 @@ public static class ZapretServiceCommands
             _ => null,
         };
 
+    private static bool MenuLabelMatches(string printed, ServiceMenuOperation operation, string label) =>
+        printed.Equals(label, StringComparison.OrdinalIgnoreCase) ||
+        (operation == ServiceMenuOperation.Install &&
+         printed.Equals("Reinstall Service", StringComparison.OrdinalIgnoreCase));
+
+    private static bool MentionsWinws(string text) =>
+        WinwsProcessRegex.IsMatch(text);
+
+    private static bool MentionsBypass(string text) =>
+        text.Contains("Bypass (winws.exe)", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Bypass (winws2.exe)", StringComparison.OrdinalIgnoreCase) ||
+        MentionsWinws(text);
+
+    private static bool IsBypassNotRunning(string text) =>
+        MentionsWinws(text) &&
+        text.Contains("is NOT RUNNING", StringComparison.OrdinalIgnoreCase);
+
     private static bool HasConflictingSoftwarePrompt(string output) =>
         output.Contains("conflicting software", StringComparison.OrdinalIgnoreCase) ||
         (output.Contains("conflicting", StringComparison.OrdinalIgnoreCase) &&
@@ -405,6 +422,7 @@ public static class ZapretServiceCommands
     {
         var text = $"{stdout}\n{stderr}";
         return text.Contains("Invalid choice", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("Invalid option", StringComparison.OrdinalIgnoreCase) ||
                text.Contains("The choice is empty", StringComparison.OrdinalIgnoreCase) ||
                text.Contains("Failed to download hosts", StringComparison.OrdinalIgnoreCase);
     }
@@ -529,8 +547,7 @@ public static class ZapretServiceCommands
         line.Contains("service is ", StringComparison.OrdinalIgnoreCase) ||
         line.Contains("\"zapret\"", StringComparison.OrdinalIgnoreCase) ||
         line.Contains("WinDivert", StringComparison.OrdinalIgnoreCase) ||
-        line.Contains("Bypass (winws.exe)", StringComparison.OrdinalIgnoreCase) ||
-        line.Contains("winws.exe", StringComparison.OrdinalIgnoreCase) ||
+        MentionsBypass(line) ||
         line.Contains("Strategy:", StringComparison.OrdinalIgnoreCase) ||
         line.Contains("Service strategy installed", StringComparison.OrdinalIgnoreCase);
 
@@ -579,7 +596,7 @@ public static class ZapretServiceCommands
          output.Contains("is ALREADY RUNNING", StringComparison.OrdinalIgnoreCase) ||
          output.Contains("\"zapret\"", StringComparison.OrdinalIgnoreCase)) &&
         (output.Contains("WinDivert", StringComparison.OrdinalIgnoreCase) ||
-         output.Contains("Bypass (winws.exe)", StringComparison.OrdinalIgnoreCase));
+         MentionsBypass(output));
 
     private static bool HasDiagnosticsFinished(string output) =>
         output.Contains("Do you want to clear the Discord cache", StringComparison.OrdinalIgnoreCase) &&
